@@ -79,21 +79,19 @@ void CDynamicCursors::renderSoftware(Pointer::CPointerManager* pointers, Render:
     if (screencopy && !forceRender && (state->hardwareFailed || state->softwareLocks != 0))
         return;
 
-    auto box = state->box.copy();
-    if (overridePos.has_value()) {
-        box.x = overridePos->x;
-        box.y = overridePos->y;
+    // The box, texture, and hotspot have to be the same per-monitor image.
+    // m_currentCursorImage is only the highest-scale variant, so using it here
+    // rotates a different bitmap around a hotspot that is not this output's.
+    const Vector2D pointerLocal = overridePos.value_or(pointers->m_pointerPos - pMonitor->m_position);
+    auto&          image        = pointers->cursorImageForMonitor(pMonitor);
+    auto           box          = image.logicalBox(pointerLocal);
 
-        box.translate(-pointers->m_currentCursorImage.hotspot);
-    }
-
-    auto texture = pointers->getCurrentCursorTexture();
+    auto texture = pointers->cursorTextureForImage(image);
     bool nearest = false;
 
     if (zoom > 1) {
-        // this first has to undo the hotspot transform from getCursorBoxGlobal
-        box.x += pointers->m_currentCursorImage.hotspot.x;
-        box.y += pointers->m_currentCursorImage.hotspot.y;
+        box.x += image.hotspot.x;
+        box.y += image.hotspot.y;
 
         auto high = highres.getTexture();
 
@@ -101,16 +99,14 @@ void CDynamicCursors::renderSoftware(Pointer::CPointerManager* pointers, Render:
             texture  = high;
             auto buf = highres.getBuffer();
 
-            // we calculate a more accurate hotspot location if we have bigger shapes
-            box.x -= (buf->m_hotspot.x / buf->size.x) * pointers->m_currentCursorImage.size.x * zoom;
-            box.y -= (buf->m_hotspot.y / buf->size.y) * pointers->m_currentCursorImage.size.y * zoom;
+            box.x -= (buf->m_hotspot.x / buf->size.x) * image.size.x * zoom;
+            box.y -= (buf->m_hotspot.y / buf->size.y) * image.size.y * zoom;
 
-            // only use nearest-neighbour if magnifying over size
-            nearest = CONFIG(highresNearest) == 2 && pointers->m_currentCursorImage.size.x * zoom > buf->size.x;
+            nearest = CONFIG(highresNearest) == 2 && image.size.x * zoom > buf->size.x;
 
         } else {
-            box.x -= pointers->m_currentCursorImage.hotspot.x * zoom;
-            box.y -= pointers->m_currentCursorImage.hotspot.y * zoom;
+            box.x -= image.hotspot.x * zoom;
+            box.y -= image.hotspot.y * zoom;
 
             nearest = CONFIG(highresNearest);
         }
@@ -131,14 +127,14 @@ void CDynamicCursors::renderSoftware(Pointer::CPointerManager* pointers, Render:
     box.x = std::round(box.x);
     box.y = std::round(box.y);
 
-    // we rotate the cursor by our calculated amount
     box.rot = resultShown.rotation;
 
     CCursorPassElement::SRenderData data;
     data.tex = texture;
     data.box = box;
 
-    data.hotspot          = pointers->m_currentCursorImage.hotspot * state->monitor->m_scale * zoom;
+    // Pivot on the pointer pixel itself, after the box has been scaled and rounded.
+    data.hotspot          = pointerLocal * pMonitor->m_scale - Vector2D{box.x, box.y};
     data.nearest          = nearest;
     data.stretchAngle     = resultShown.stretch.angle;
     data.stretchMagnitude = resultShown.stretch.magnitude;
@@ -161,13 +157,7 @@ It is largely identical to hyprlands implementation, but expands the damage regi
 */
 void CDynamicCursors::damageSoftware(Pointer::CPointerManager* pointers) {
 
-    // we damage a padding of the diagonal around the hotspot, to accommodate for all possible hotspots and rotations
-    auto     zoom     = resultShown.scale;
-    Vector2D size     = pointers->m_currentCursorImage.size / pointers->m_currentCursorImage.scale * zoom;
-    int      diagonal = size.size();
-    Vector2D padding  = {diagonal, diagonal};
-
-    CBox b = CBox{pointers->m_pointerPos, size + (padding * 2)}.translate(-(pointers->m_currentCursorImage.hotspot * zoom + padding));
+    auto zoom = resultShown.scale;
 
     for (auto const& mw : pointers->m_monitorStates) {
         auto monitor = mw->monitor.lock();
@@ -175,14 +165,20 @@ void CDynamicCursors::damageSoftware(Pointer::CPointerManager* pointers) {
             continue;
 
         const bool usesSoftware = mw->softwareLocks > 0 || mw->hardwareFailed || monitor->shouldUseSoftwareCursors();
-        if (!usesSoftware)
+        if (!usesSoftware || monitor->shouldSkipScheduleFrameOnMouseEvent())
             continue;
 
-        if (monitor->shouldSkipScheduleFrameOnMouseEvent() || !b.overlaps(monitor->logicalBox()))
+        auto&      image   = pointers->cursorImageForMonitor(monitor);
+        const auto logical = image.logicalSize() * zoom;
+        CBox       b       = image.logicalBox(pointers->m_pointerPos);
+        b.w *= zoom;
+        b.h *= zoom;
+        // Cover every tilt around the hotspot. The far corner is at most one diagonal away.
+        b.expand(std::hypot(logical.x, logical.y));
+        if (!b.overlaps(monitor->logicalBox()))
             continue;
 
-        CBox damageBox = b.copy().translate(-monitor->m_position).scale(monitor->m_scale).round();
-        monitor->addDamage(damageBox);
+        monitor->addDamage(b.copy().translate(-monitor->m_position).scale(monitor->m_scale).round());
     }
 }
 
