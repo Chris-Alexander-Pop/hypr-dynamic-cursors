@@ -66,8 +66,8 @@ void CDynamicCursors::renderSoftware(Pointer::CPointerManager* pointers, Render:
     auto state = pointers->stateFor(pMonitor);
     auto zoom  = resultShown.scale;
 
-    if (!state->hardwareFailed && state->softwareLocks == 0 && !screencopy) {
-        if (pointers->m_currentCursorImage.surface)
+    if (!forceRender && !state->hardwareFailed && state->softwareLocks == 0 && !screencopy) {
+        if (pointers->m_currentCursorImage.surface && !ctx.m_blockSurfaceFeedback)
             pointers->m_currentCursorImage.surface->resource()->frame(now);
 
         return;
@@ -125,6 +125,8 @@ void CDynamicCursors::renderSoftware(Pointer::CPointerManager* pointers, Render:
     if (box.intersection(CBox{{}, {pMonitor->m_size}}).empty())
         return;
 
+    const auto logicalBox = box.copy();
+
     box.scale(pMonitor->m_scale);
     box.x = std::round(box.x);
     box.y = std::round(box.y);
@@ -143,7 +145,13 @@ void CDynamicCursors::renderSoftware(Pointer::CPointerManager* pointers, Render:
 
     g_pHyprRenderer->addPassElement(ctx, makeUnique<CCursorPassElement>(std::move(data)));
 
-    if (pointers->m_currentCursorImage.surface)
+    // to erase the leftover when the backend switches off the software cursor
+    if (!screencopy) {
+        state->swRendered    = true;
+        state->swRenderedBox = logicalBox.copy().expand(std::hypot(logicalBox.w, logicalBox.h));
+    }
+
+    if (pointers->m_currentCursorImage.surface && !ctx.m_blockSurfaceFeedback)
         pointers->m_currentCursorImage.surface->resource()->frame(now);
 }
 
@@ -161,16 +169,20 @@ void CDynamicCursors::damageSoftware(Pointer::CPointerManager* pointers) {
 
     CBox b = CBox{pointers->m_pointerPos, size + (padding * 2)}.translate(-(pointers->m_currentCursorImage.hotspot * zoom + padding));
 
-    static auto PNOHW = CConfigValue<Config::INTEGER>("cursor:no_hardware_cursors");
-
-    for (auto& mw : pointers->m_monitorStates) {
-        if (mw->monitor.expired())
+    for (auto const& mw : pointers->m_monitorStates) {
+        auto monitor = mw->monitor.lock();
+        if (!monitor || !monitor->m_output || monitor->isMirror())
             continue;
 
-        if ((mw->softwareLocks > 0 || mw->hardwareFailed || *PNOHW) && b.overlaps({mw->monitor->m_position, mw->monitor->m_size})) {
-            g_pHyprRenderer->damageBox(b, mw->monitor->shouldSkipScheduleFrameOnMouseEvent());
-            break;
-        }
+        const bool usesSoftware = mw->softwareLocks > 0 || mw->hardwareFailed || monitor->shouldUseSoftwareCursors();
+        if (!usesSoftware)
+            continue;
+
+        if (monitor->shouldSkipScheduleFrameOnMouseEvent() || !b.overlaps(monitor->logicalBox()))
+            continue;
+
+        CBox damageBox = b.copy().translate(-monitor->m_position).scale(monitor->m_scale).round();
+        monitor->addDamage(damageBox);
     }
 }
 
@@ -278,11 +290,11 @@ SP<Aquamarine::IBuffer> CDynamicCursors::renderHardware(Pointer::CPointerManager
     else
         g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{{0.F, 0.F, 0.F, 0.F}});
 
-    CBox   xbox      = {cursorPadding, Vector2D{Pointer::mgr()->m_currentCursorImage.size / Pointer::mgr()->m_currentCursorImage.scale * state->monitor->m_scale * zoom}.round()};
-    Mat3x3 transform = toTransform(xbox, resultShown.rotation, Pointer::mgr()->m_currentCursorImage.hotspot * state->monitor->m_scale * zoom, resultShown.stretch.angle,
-                                   resultShown.stretch.magnitude);
+    CBox xbox = {cursorPadding, Vector2D{Pointer::mgr()->m_currentCursorImage.size / Pointer::mgr()->m_currentCursorImage.scale * state->monitor->m_scale * zoom}.round()};
+    placeCursorBox(xbox, resultShown.rotation, Pointer::mgr()->m_currentCursorImage.hotspot * state->monitor->m_scale * zoom, resultShown.stretch.angle,
+                   resultShown.stretch.magnitude);
 
-    drawCursor(ctx, transform, texture, xbox, damageRegion, zoom > 1 && CONFIG(highresNearest));
+    drawCursor(ctx, texture, xbox, damageRegion, zoom > 1 && CONFIG(highresNearest));
 
     g_pHyprRenderer->endRender();
 
@@ -359,7 +371,7 @@ void CDynamicCursors::onCursorMoved(Pointer::CPointerManager* pointers) {
             continue;
 
         const auto CURSORPOS = pointers->getCursorPosForMonitor(m);
-        m->m_output->moveCursor(CURSORPOS);
+        m->m_output->moveCursor(CURSORPOS, m->shouldSkipScheduleFrameOnMouseEvent());
 
         state->monitor->m_scanoutNeedsCursorUpdate = true;
     }
